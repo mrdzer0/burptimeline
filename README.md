@@ -56,7 +56,7 @@ python3 src/main.py path/to/project.burp
 
 **Example:**
 ```bash
-python3 src/main.py data/project.burp -o reports/pentest_report.html --scope "example\\.com$"
+python3 src/main.py data/project.burp -o reports/pentest_report.html --scope "example\\.com"
 ```
 
 ## Output
