@@ -1,8 +1,10 @@
 # SlingTrace
 
-SlingTrace reads HTTP traffic from a Burp project and turns it into an offline HTML report. It is the **Trace** tool in Elah Project: a way to review what was captured, which hosts were involved, and which endpoints appeared during a test.
+SlingTrace turns HTTP traffic from a Burp project into an offline HTML report. It is the **Trace** tool in Elah Project: a way to review the hosts, activity, and endpoints captured during a test.
 
-For the Burp project layout tested here, SlingTrace reads Proxy HTTP history records, including their capture times and linked responses. If it does not recognize that layout, it falls back to a more cautious scan for HTTP text. The report describes **observed traffic**, not completed test cases or confirmed vulnerabilities. See [what we have validated](docs/BURP_COMPATIBILITY.md) before using counts as a Burp history reference.
+![SlingTrace demo](burptimeline.gif)
+
+SlingTrace reads capture times and linked responses from a recognized Burp Proxy history layout. Other layouts use a cautious HTTP text scan, which may miss records or their times. The report describes captured traffic; it cannot confirm completed tests or vulnerabilities. Compare its counts with Burp before treating them as a complete history.
 
 ## Start with the local web app
 
@@ -12,7 +14,7 @@ SlingTrace supports Python 3.10–3.12. From the project directory:
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.lock
-python -m pip install --no-build-isolation --no-deps -e .
+python -m pip install --no-deps -e .
 slingtrace-web
 ```
 
@@ -42,14 +44,6 @@ The **Executive summary** is shorter: an overview, host and subdomain comparison
 
 Both reports are self-contained HTML files that work offline. They may contain sensitive hostnames, paths, and URLs, so keep them with the rest of your engagement material.
 
-For a walkthrough of host selection, dates, filters, exports, and common questions, read the [user guide](docs/USER_GUIDE.md). Technical details live in the [HTTP extraction notes](docs/HTTP_EXTRACTION.md), [manifest contract](docs/RESULT_MODEL.md), and [Burp compatibility evidence](docs/BURP_COMPATIBILITY.md).
+Burp projects are not bundled with the repository. By default, temporary web data goes in `data/` and generated reports go in `reports/`; those folders and all `*.burp` files are ignored by Git. If you save a report elsewhere, check it before committing.
 
-## For contributors
-
-Install `requirements-dev.lock` in a fresh environment instead of `requirements.lock`, then run:
-
-```sh
-PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -m pytest -q
-```
-
-Dependencies are pinned in the lock files and `pyproject.toml`. The [backlog](docs/SLINGTRACE_BACKLOG.md) tracks open work; the [source inventory](docs/SOURCE_INVENTORY.md) explains what belongs in the repository.
+The [user guide](docs/USER_GUIDE.md) walks through host selection, dates, filters, exports, and the limits of what can be read from a project.

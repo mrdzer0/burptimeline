@@ -12,10 +12,12 @@ Use Python 3.10, 3.11, or 3.12. Run these commands from the project directory:
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.lock
-python -m pip install --no-build-isolation --no-deps -e .
+python -m pip install --no-deps -e .
 ```
 
 To use the browser interface, run `slingtrace-web` and open **http://127.0.0.1:5000**. Leave that terminal open while you work; press Ctrl-C when you are done. If port 5000 is occupied, start it with `SLINGTRACE_PORT=5050 slingtrace-web` and open the matching localhost address. The app only accepts loopback addresses.
+
+Bring your own Burp project; the repository does not include one. The web app keeps temporary analysis in `data/` and writes reports to `reports/` by default. Both folders and all `*.burp` files are ignored by Git. A report saved elsewhere in the repository may still be picked up by Git, so check it before committing.
 
 ## Make a report in the browser
 
@@ -77,7 +79,7 @@ The JavaScript export preserves a recorded HTTP or HTTPS scheme. If a request on
 
 Every report has a sibling `.manifest.json`. It records the source SHA-256 hash, parser and source-format labels, effective options, observed and selected time periods, exclusion counts, and diagnostics. It does not contain request bodies. If a count looks surprising, check the manifest's selected scope and filters first, then its input status and diagnostics.
 
-Known Burp Proxy history rows have been structurally checked against several local project files. A comparison against a Burp GUI or export is still open. Unrecognized layouts use the fallback HTTP text scan, where records and times may be incomplete. [Burp compatibility](BURP_COMPATIBILITY.md) explains the evidence; [HTTP extraction](HTTP_EXTRACTION.md) explains the parser's boundaries.
+SlingTrace reads recorded capture times and linked responses from a recognized Burp Proxy history layout. If the layout is not recognized, it scans for HTTP text; records, responses, and times may then be incomplete. The manifest says which route was used and records extraction warnings. Compare its counts with Burp's GUI or export before treating them as a complete HTTP history.
 
 ## If something looks missing
 
