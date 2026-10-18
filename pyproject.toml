@@ -1,0 +1,49 @@
+[build-system]
+requires = ["setuptools==78.1.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slingtrace"
+version = "0.6.0"
+description = "Exploratory HTTP candidate analysis for Burp project files"
+readme = "README.md"
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "Flask==3.0.3",
+    "Werkzeug==3.1.3",
+]
+
+[project.optional-dependencies]
+dev = ["pytest==9.0.3"]
+
+[project.scripts]
+slingtrace = "main:main"
+slingtrace-web = "web_app:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+packages = ["slingtrace_ui"]
+py-modules = [
+    "burp_timeline_parser",
+    "burp_history",
+    "generate_report",
+    "host_scope",
+    "http_records",
+    "main",
+    "report_page",
+    "report_executive",
+    "report_script",
+    "report_style",
+    "result_model",
+    "runtime_config",
+    "report_dataset",
+    "time_filters",
+    "web_app",
+]
+
+[tool.setuptools.package-data]
+slingtrace_ui = ["templates/*.html", "static/*.css", "static/*.js"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

@@ -3,21 +3,28 @@ __pycache__/
 *.py[cod]
 *$py.class
 
-# Output files
-reports/
-*.html
-
-# Data files
-data/
+# Generated reports and uploaded projects
+/reports/
+/data/
 *.burp
-tests/
+/tests/
+/scripts/
 
 # Environment
 .env
+.env.*
+!.env.example
+*.key
+*.pem
 .venv
 env/
 venv/
 ENV/
+.pytest_cache/
+.coverage
+*.egg-info/
+/build/
+/dist/
 
 # OS generated files
 .DS_Store

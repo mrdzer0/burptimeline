@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#023047">
+  <title>SlingTrace · Report workspace</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="{{ url_for('static', filename='workspace.css') }}">
+  <script src="{{ url_for('static', filename='workspace.js') }}" defer></script>
+</head>
+<body data-max-upload-bytes="{{ max_upload_bytes }}">
+  <a class="skip-link" href="#workspace">Skip to report settings</a>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <svg class="brand-symbol" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <path d="M5 28C9 12 17 6 29 8" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/>
+          <circle cx="5" cy="28" r="3" fill="currentColor"/>
+          <circle cx="30" cy="8" r="3" fill="#8ecae6"/>
+          <path d="M14 27h16" stroke="#8ecae6" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+        <span class="brand-name">SlingTrace</span>
+        <span class="brand-origin">Elah Project / Trace</span>
+      </div>
+      <span class="local-status">Local workspace</span>
+    </div>
+  </header>
+
+  <noscript><p class="noscript-note">Enable JavaScript to import a project and generate a report.</p></noscript>
+
+  <div class="app-layout">
+    <aside class="source-panel" aria-labelledby="upload-title">
+      <p class="section-label">Source</p>
+      <h2 id="upload-title">Project file</h2>
+      <p class="source-intro">Start with a Burp project from your engagement.</p>
+      <form id="upload-form">
+        <input class="file-input visually-hidden" id="project-file" name="file" type="file" accept=".burp" aria-label="Choose a Burp project file" required>
+        <label class="file-picker" for="project-file">
+          <svg class="file-icon" width="23" height="27" viewBox="0 0 24 28" fill="none" aria-hidden="true">
+            <path d="M4 1h10l6 6v19H4zM14 1v7h6M8 14h8M8 19h6" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>
+          </svg>
+          <span class="file-info"><strong id="selected-file">Choose a file</strong><small id="selected-size">Burp project · .burp</small></span>
+          <span class="file-browse">Browse</span>
+        </label>
+        <p class="hint">Up to {{ max_upload_mb }} MiB per upload.</p>
+        <button class="import-button" id="upload-button" type="submit" disabled>Read project</button>
+      </form>
+      <p class="source-note">
+        <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2" y="2" width="12" height="9" rx="1" stroke="currentColor"/><path d="M5 14h6M8 11v3" stroke="currentColor"/></svg>
+        Processed here; the uploaded source is removed after reading.
+      </p>
+      <p class="hint retention-note">Parsed results and reports stay for {{ retention_hours }} hours, or until you clear the run.</p>
+
+      <div class="feedback" id="upload-feedback" role="status" aria-live="polite" hidden>
+        <p class="feedback-title" id="upload-feedback-title"></p>
+        <p class="feedback-text" id="upload-feedback-text"></p>
+        <progress id="parse-progress" max="100" value="0" aria-label="Project parsing progress" hidden></progress>
+        <button class="text-button cancel-import" id="cancel-import" type="button" hidden>Cancel import</button>
+      </div>
+
+      <details class="reader-note">
+        <summary>About the project reader</summary>
+        <p><span class="reader-tag">Experimental</span><br>Counts represent extracted HTTP candidates. Coverage against Burp history has not been verified. Status and time stay unknown when a response cannot be reliably linked.</p>
+        <p>Capture time takes precedence when available. Response HTTP Date may be used as an estimate.</p>
+      </details>
+    </aside>
+
+    <main class="workspace" id="workspace">
+      <div class="workspace-heading">
+        <div>
+          <h1 id="report-title">Prepare a report</h1>
+          <p>Choose target hosts and report detail. Leave dates blank to include requests without a known time.</p>
+        </div>
+        <span class="workspace-caption">Burp project / HTML export</span>
+      </div>
+
+      <dl class="summary" id="run-summary" aria-label="Imported project summary" hidden>
+        <div><dt id="summary-count-label">Request candidates</dt><dd id="summary-count">—</dd></div>
+        <div><dt>Hosts found</dt><dd id="summary-hosts">—</dd></div>
+        <div><dt>Responses paired</dt><dd id="summary-paired">—</dd></div>
+        <div><dt id="summary-time-label">Request times</dt><dd id="summary-estimated">—</dd></div>
+        <div><dt>Extraction</dt><dd><span class="input-status" id="summary-status">—</span></dd></div>
+      </dl>
+      <div class="run-toolbar" id="run-toolbar" hidden>
+        <span>Clear the cached analysis and every report made from this run.</span>
+        <button class="text-button" id="clear-run" type="button">Clear run and reports</button>
+      </div>
+
+      <div class="report-sheet">
+        <form id="report-form">
+          <fieldset id="report-fields" disabled>
+            <legend class="visually-hidden">Report settings</legend>
+            <div class="report-grid">
+              <section class="scope-section" aria-labelledby="scope-title">
+                <div class="section-heading"><h2 id="scope-title">Target hosts</h2><span class="selection-count" id="selection-count" aria-live="polite">0 selected</span></div>
+                <p class="section-description">Select a domain to include its listed hosts, or choose individual subdomains for a narrower scope.</p>
+                <p class="scope-suggestion" id="suggested-scope-copy" role="note" aria-live="polite" hidden></p>
+                <div class="host-toolbar">
+                  <input class="host-search" id="host-search" type="search" placeholder="Find a host…" aria-label="Find a host" autocomplete="off">
+                  <div class="selection-actions"><button class="text-button" id="select-all-hosts" type="button">Select all</button><button class="text-button" id="clear-hosts" type="button">Clear</button></div>
+                </div>
+                <div class="scope-empty" id="scope-empty">
+                  <svg width="57" height="45" viewBox="0 0 60 48" fill="none" aria-hidden="true">
+                    <path d="M9 13h42M9 35h42M19 13v22M41 13v22" stroke="#8ecae6" stroke-width="1.5"/>
+                    <rect x="2" y="6" width="23" height="14" rx="3" fill="#e4f2f9" stroke="currentColor" stroke-width="1.5"/>
+                    <rect x="35" y="28" width="23" height="14" rx="3" fill="#e4f2f9" stroke="currentColor" stroke-width="1.5"/>
+                    <circle cx="8" cy="13" r="2" fill="#ffb703"/><circle cx="41" cy="35" r="2" fill="#fb8500"/>
+                  </svg>
+                  <strong id="scope-empty-title">No project loaded</strong>
+                  <p id="scope-empty-copy">Choose a project file. Its hosts will appear here after parsing.</p>
+                </div>
+                <div class="host-list" id="host-list" hidden></div>
+                <p class="no-matches" id="no-host-matches" hidden>No hosts match this search.</p>
+                <label class="check-line subdomain-option"><input id="include-subdomains" type="checkbox">Include subdomains of selected hosts</label>
+                <p class="hint subdomain-hint">Hosts with a port include subdomains on that same port. IP addresses remain exact.</p>
+              </section>
+
+              <section class="options-section" aria-labelledby="options-title">
+                <h2 id="options-title">Report options</h2>
+                <div class="option-group date-group">
+                  <span class="field-label" id="period-label">Date range <span class="optional-label">Optional · UTC</span></span>
+                  <div class="date-pair" role="group" aria-labelledby="period-label">
+                    <label for="start-date">From<input class="field" id="start-date" type="date" aria-describedby="date-hint date-window"></label>
+                    <label for="end-date">To<input class="field" id="end-date" type="date" aria-describedby="date-hint date-window"></label>
+                  </div>
+                  <p class="hint" id="date-hint">Leave dates blank to include requests without a known time. With a date filter, they are left out unless you check the option below.</p>
+                  <p class="date-window" id="date-window" aria-live="polite" hidden></p>
+                  <label class="check-line"><input id="include-undated" type="checkbox"><span>Include requests without a known time when filtering by date</span></label>
+                  <p class="hint date-error" id="date-error" role="alert" hidden></p>
+                </div>
+                <div class="option-group">
+                  <label class="field-label" for="report-type">Detail level</label>
+                  <select class="field" id="report-type" aria-describedby="report-type-hint"><option value="detailed">Detailed report</option><option value="executive">Executive summary</option></select>
+                  <p class="hint" id="report-type-hint">Detailed keeps the endpoint inventory. Executive shows a compact overview, host comparison, shared endpoint matrix, activity map, and printable brief.</p>
+                </div>
+                <div class="option-group asset-filter-group">
+                  <label class="check-line"><input id="exclude-static-assets" type="checkbox"><span>Exclude static asset endpoints</span></label>
+                  <p class="hint">Hides .txt, .css, .ttf/.woff/.woff2 fonts, .ico, common images and .map files. JavaScript (.js) stays included.</p>
+                </div>
+                <div class="option-group" id="disable-sitemap-option"><label class="check-line"><input id="disable-sitemap" type="checkbox"><span>Skip sitemap</span></label></div>
+              </section>
+            </div>
+          </fieldset>
+          <div class="form-actions">
+            <p id="report-ready-hint">Import a project to continue.</p>
+            <button class="generate-button" id="generate-button" type="submit" disabled>Generate report<svg width="17" height="16" viewBox="0 0 18 16" fill="none" aria-hidden="true"><path d="M2 8h13M10 3l5 5-5 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+          </div>
+        </form>
+      </div>
+
+      <div class="feedback" id="report-feedback" role="status" aria-live="polite" hidden>
+        <p class="feedback-title" id="report-feedback-title"></p>
+        <p class="feedback-text" id="report-feedback-text"></p>
+      </div>
+
+      <section class="result" id="report-result" aria-labelledby="result-title" tabindex="-1" hidden>
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.5"/><path d="m8 12 3 3 5-6" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <div>
+          <h2 id="result-title">Your report is ready</h2>
+          <p id="result-note">Extraction notes are included in the report and its manifest.</p>
+          <div class="result-links"><a id="open-report" target="_blank" rel="noopener">Open report ↗</a><a id="download-report" download>Download HTML</a><a id="download-manifest" download>Manifest</a></div>
+        </div>
+      </section>
+
+    </main>
+    <footer class="workspace-footer"><span>SlingTrace / Elah Project</span><span>Analysis and reports stay in this local workspace until cleared or expired.</span></footer>
+  </div>
+</body>
+</html>

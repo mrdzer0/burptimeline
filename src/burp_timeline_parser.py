@@ -1,139 +1,42 @@
-"""
-Burp Suite Project File Parser - Timeline Extraction
+"""Experimental HTTP candidate extraction from Burp project bytes."""
 
-Parses binary .burp project files by extracting printable string sequences
-and reconstructing HTTP request/response pairs with timestamps.
-"""
-
+import hashlib
+import mmap
 import re
-import struct
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
 from typing import Optional
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
+from urllib.parse import urlsplit
 
+from http_records import scan_http_records
+from burp_history import scan_proxy_history
+from host_scope import canonicalize_host, split_host_port
 
-@dataclass
-class BurpAnnotation:
-    """A Burp Suite annotation (note) attached to a request."""
-    note: str
-    method: str = ''
-    host: str = ''
-    path: str = ''
-    collection: str = ''
-    byte_offset: int = 0
-
-
-@dataclass
-class OrganizerItem:
-    """An item from the Burp Organizer tab."""
-    collection: str
-    method: str = ''
-    host: str = ''
-    path: str = ''
-    status_code: int = 0
-    note: str = ''
-    byte_offset: int = 0
-
-
-@dataclass
-class HttpEntry:
-    """Represents a single HTTP request/response pair."""
-    timestamp: Optional[datetime]
-    method: str
-    path: str
-    host: str
-    status_code: Optional[int] = None
-    content_type: Optional[str] = None
-    is_in_scope: bool = True
-    byte_offset: int = 0
-    tool: str = 'Proxy'
-
-
-
-@dataclass
-class PentestSession:
-    """A continuous pentesting session (gap > threshold = new session)."""
-    start: datetime
-    end: datetime
-    request_count: int = 0
-
-    @property
-    def duration_minutes(self) -> float:
-        return (self.end - self.start).total_seconds() / 60
-
-
-@dataclass
-class ParseResult:
-    """Complete parsed result from a Burp project file."""
-    filename: str
-    entries: list = field(default_factory=list)
-    sessions: list = field(default_factory=list)
-    in_scope_hosts: set = field(default_factory=set)
-    all_hosts: set = field(default_factory=set)
-    annotations: list = field(default_factory=list)
-    organizer_items: list = field(default_factory=list)
-
-    @property
-    def start_time(self) -> Optional[datetime]:
-        timestamped = [e for e in self.entries if e.timestamp]
-        return min(e.timestamp for e in timestamped) if timestamped else None
-
-    @property
-    def end_time(self) -> Optional[datetime]:
-        timestamped = [e for e in self.entries if e.timestamp]
-        return max(e.timestamp for e in timestamped) if timestamped else None
-
-    @property
-    def total_duration_hours(self) -> float:
-        if self.start_time and self.end_time:
-            return (self.end_time - self.start_time).total_seconds() / 3600
-        return 0
-
-    @property
-    def active_hours(self) -> float:
-        return sum(s.duration_minutes for s in self.sessions) / 60
-
-    @property
-    def in_scope_entries(self) -> list:
-        return [e for e in self.entries if e.is_in_scope]
-
-    def filter_by_date(self, start_date=None, end_date=None):
-        """Filter entries by date range and recompute sessions/hosts."""
-        if start_date or end_date:
-            filtered = []
-            for e in self.entries:
-                if not e.timestamp:
-                    continue  # Drop entries without timestamps when filtering
-                if start_date and e.timestamp < start_date:
-                    continue
-                if end_date and e.timestamp > end_date:
-                    continue
-                filtered.append(e)
-            self.entries = filtered
-
-            # Recompute hosts and sessions
-            self.in_scope_hosts = set()
-            self.all_hosts = set()
-            for e in self.entries:
-                self.all_hosts.add(e.host)
-                if e.is_in_scope:
-                    self.in_scope_hosts.add(e.host)
-
-            from burp_timeline_parser import compute_sessions
-            in_scope = [e for e in self.entries if e.is_in_scope]
-            self.sessions = compute_sessions(in_scope)
+from result_model import (
+    AnalysisPeriod,
+    AnalysisOptions,
+    BurpAnnotation,
+    Diagnostic,
+    HttpEntry,
+    OrganizerItem,
+    ParseResult,
+    PentestSession,
+    ResultManifest,
+    SourceReference,
+)
 
 
 # ----- Scope / Host Classification -----
 
 
 def is_in_scope(host: str, scope_patterns: list = None) -> bool:
-    """Determine if a host is in-scope (target) based on allow-list patterns."""
+    """Match allow-list regexes against a canonical whole host authority."""
     if not scope_patterns:
         return True  # If no scope defined yet, mark everything (will be filtered later)
-    return any(re.search(p, host, re.IGNORECASE) for p in scope_patterns)
+    canonical_host = canonicalize_host(host)
+    return any(re.fullmatch(p, canonical_host, re.IGNORECASE) for p in scope_patterns)
 
 
 def auto_detect_scope(entries: list) -> list:
@@ -147,7 +50,11 @@ def auto_detect_scope(entries: list) -> list:
     """
     from collections import Counter
 
-    host_counts = Counter(e.host for e in entries if e.host != 'unknown')
+    host_counts = Counter()
+    for entry in entries:
+        host = canonicalize_host(entry.host)
+        if host and host != 'unknown':
+            host_counts[host] += 1
 
     # Common third-party TLD patterns to exclude from auto-detection
     NOISE_PATTERNS = [
@@ -177,13 +84,14 @@ def auto_detect_scope(entries: list) -> list:
     # Filter out noise hosts
     target_candidates = {}
     for host, count in host_counts.most_common():
-        is_noise = any(re.search(p, host, re.IGNORECASE) for p in NOISE_PATTERNS)
+        host_name, _, _ = split_host_port(host)
+        is_noise = any(re.search(p, host_name, re.IGNORECASE) for p in NOISE_PATTERNS)
         if not is_noise and count >= 3:
             target_candidates[host] = count
 
     if not target_candidates:
         # Fallback: use top 5 hosts
-        return [re.escape(h) for h, _ in host_counts.most_common(5)]
+        return [re.escape(h) + r'\Z' for h, _ in host_counts.most_common(5)]
 
     # Country-code second-level TLDs (e.g., .co.id, .go.id, .ac.uk)
     CC_SLDS = {'co', 'go', 'or', 'ac', 'net', 'web', 'sch', 'mil', 'gov', 'org', 'com'}
@@ -193,126 +101,157 @@ def auto_detect_scope(entries: list) -> list:
     # e.g., "vospay.co.id" -> "vospay.co.id" (handles country-code SLD)
     base_domains = Counter()
     for host in target_candidates:
-        parts = host.split('.')
+        host_name, _, is_ip = split_host_port(host)
+        if is_ip:
+            base_domains[(host_name, True)] += target_candidates[host]
+            continue
+
+        parts = host_name.split('.')
         if len(parts) >= 3 and parts[-2] in CC_SLDS and len(parts[-1]) == 2:
             # Country-code SLD: e.g., vospay.co.id -> take last 3 parts
             base = '.'.join(parts[-3:])
         elif len(parts) >= 2:
             base = '.'.join(parts[-2:])
         else:
-            base = host
-        base_domains[base] += target_candidates[host]
+            base = host_name
+        base_domains[(base, False)] += target_candidates[host]
 
     # Top base domains are our scope
     scope_patterns = []
-    for base_domain, count in base_domains.most_common(5):
+    for (base_domain, is_ip), count in base_domains.most_common(5):
         if count >= 5:  # At least 5 requests to be considered a real target
-            pattern = re.escape(base_domain) + r'$'
+            subdomain_prefix = '' if is_ip else r'(?:[^.]+\.)*'
+            pattern = subdomain_prefix + re.escape(base_domain) + r'(?::[0-9]+)?\Z'
             scope_patterns.append(pattern)
-            print(f"  [+] Auto-detected scope: *.{base_domain} ({count} requests)")
 
-    return scope_patterns if scope_patterns else [re.escape(h) + '$' for h, _ in host_counts.most_common(3)]
+    return scope_patterns if scope_patterns else [
+        re.escape(h) + r'\Z' for h, _ in host_counts.most_common(3)
+    ]
 
 
 # ----- URL Normalization -----
 
-# Patterns to normalize dynamic path segments
-ID_PATTERNS = [
-    (r'/\d{5,}', '/{id}'),           # numeric IDs with 5+ digits
-    (r'/[0-9a-f]{24,}', '/{hash}'),  # MongoDB-style hex IDs
-    (r'/[0-9a-f-]{36}', '/{uuid}'),  # UUIDs
-]
+UUID_SEGMENT = re.compile(
+    r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\Z', re.IGNORECASE
+)
+NUMERIC_SEGMENT = re.compile(r'[0-9]{5,}\Z')
+HEX_SEGMENT = re.compile(r'[0-9a-f]{24,}\Z', re.IGNORECASE)
 
 
 def normalize_path(path: str) -> str:
-    """Normalize a URL path by replacing dynamic segments and stripping query params."""
-    # Strip query string
-    path = path.split('?')[0]
-    # Strip fragment
-    path = path.split('#')[0]
-    # Normalize ID-like segments
-    for pattern, replacement in ID_PATTERNS:
-        path = re.sub(pattern, replacement, path)
-    return path
+    """Normalize complete URL path segments, preserving separators and case."""
+    pathname = path.split('?', 1)[0].split('#', 1)[0]
+    segments = []
+    for segment in pathname.split('/'):
+        if UUID_SEGMENT.fullmatch(segment):
+            segments.append('{uuid}')
+        elif NUMERIC_SEGMENT.fullmatch(segment):
+            segments.append('{id}')
+        elif HEX_SEGMENT.fullmatch(segment):
+            segments.append('{hash}')
+        else:
+            segments.append(segment)
+    return '/'.join(segments)
 
 
 # ----- Binary File Parsing -----
 
-CHUNK_SIZE = 4 * 1024 * 1024  # 4MB chunks for memory efficiency
-OVERLAP = 8192  # Overlap between chunks to not miss cross-boundary strings
-
-# Regex patterns for extraction
-RE_REQUEST_LINE = re.compile(
-    rb'(GET|POST|PUT|DELETE|PATCH|OPTIONS|HEAD)\s+(/\S*)\s+HTTP/[\d.]+'
-)
-RE_HOST_HEADER = re.compile(rb'Host:\s*(\S+)', re.IGNORECASE)
-RE_DATE_HEADER = re.compile(
-    rb'Date:\s*([A-Z][a-z]+,\s+\d{1,2}\s+[A-Z][a-z]+\s+\d{4}\s+\d{2}:\d{2}:\d{2}\s+GMT)',
-    re.IGNORECASE
-)
-RE_STATUS_LINE = re.compile(rb'HTTP/[\d.]+\s+(\d{3})\s+')
-RE_CONTENT_TYPE = re.compile(rb'Content-Type:\s*([^\r\n]+)', re.IGNORECASE)
+HASH_BLOCK_SIZE = 4 * 1024 * 1024  # HTTP extraction scans the complete read-only mapping.
+METADATA_SCAN_CHUNK_SIZE = 1024 * 1024
+MAX_ORGANIZER_INDEX_TERMS = 100_000
+MAX_ORGANIZER_INDEX_BYTES = 16 * 1024 * 1024
+MAX_ORGANIZER_INDEX_VALUE_CHARS = 64 * 1024
+MAX_ORGANIZER_COLLECTION_CANDIDATES = 100_000
+DEFAULT_MAX_METADATA_ITEMS = 50_000
+DEFAULT_METADATA_MEMORY_BYTES = 64 * 1024 * 1024
 
 
-def parse_date(date_bytes: bytes) -> Optional[datetime]:
-    """Parse an HTTP Date header value into a datetime."""
-    try:
-        date_str = date_bytes.decode('ascii', errors='ignore').strip()
-        # "Tue, 01 Nov 2022 03:36:15 GMT"
-        return datetime.strptime(date_str, '%a, %d %b %Y %H:%M:%S %Z').replace(
-            tzinfo=timezone.utc
-        )
-    except (ValueError, TypeError):
-        return None
+class ParseCancelled(RuntimeError):
+    """Raised when a caller requests cancellation during a parser stage."""
 
+
+@dataclass
+class MetadataBudget:
+    """Approximate retained metadata budget, separate from HTTP entry storage."""
+
+    max_items: int = DEFAULT_MAX_METADATA_ITEMS
+    max_bytes: int = DEFAULT_METADATA_MEMORY_BYTES
+    items: int = 0
+    estimated_bytes: int = 0
+    exhausted: bool = False
+
+    def __post_init__(self):
+        if self.max_items < 1 or self.max_bytes < 1:
+            raise ValueError("metadata limits must be positive")
+
+    def reserve(self, item) -> bool:
+        if self.exhausted:
+            return False
+        strings = [value for value in vars(item).values() if isinstance(value, str)]
+        # Deliberately conservative to cover Python objects and list references.
+        cost = 1024 + sum(2 * len(value.encode("utf-8", errors="replace")) for value in strings)
+        if self.items >= self.max_items or self.estimated_bytes + cost > self.max_bytes:
+            self.exhausted = True
+            return False
+        self.items += 1
+        self.estimated_bytes += cost
+        return True
+
+
+def _check_cancelled(cancel_check) -> None:
+    if cancel_check is not None and cancel_check():
+        raise ParseCancelled("Parsing was cancelled.")
+
+
+def _iter_find(data, needle: bytes, *, start: int = 0, stop: int = None,
+               chunk_size: int = METADATA_SCAN_CHUNK_SIZE, cancel_check=None):
+    """Find offsets with bounded copies, including matches crossing chunk edges."""
+    if not needle:
+        raise ValueError("needle must not be empty")
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    end = len(data) if stop is None else min(len(data), stop)
+    cursor = max(0, start)
+    overlap = len(needle) - 1
+    while cursor < end:
+        _check_cancelled(cancel_check)
+        chunk_end = min(end, cursor + chunk_size)
+        window_end = min(end, chunk_end + overlap)
+        window = data[cursor:window_end]
+        search_at = 0
+        while True:
+            offset = window.find(needle, search_at)
+            if offset < 0 or cursor + offset >= chunk_end:
+                break
+            yield cursor + offset
+            search_at = offset + 1
+        cursor = chunk_end
+
+
+def _add_limit_diagnostic(diagnostics, code: str, message: str) -> None:
+    if diagnostics is not None and not any(item.code == code for item in diagnostics):
+        diagnostics.append(Diagnostic(code=code, message=message))
+
+
+def source_sha256(filepath: Path) -> str:
+    digest = hashlib.sha256()
+    with filepath.open('rb') as source:
+        for chunk in iter(lambda: source.read(HASH_BLOCK_SIZE), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 def extract_http_entries_from_chunk(chunk: bytes, base_offset: int) -> list:
-    """Extract HTTP entries from a binary chunk."""
-    entries = []
-
-    # Find all request lines in this chunk
-    for match in RE_REQUEST_LINE.finditer(chunk):
-        method = match.group(1).decode('ascii', errors='ignore')
-        path = match.group(2).decode('ascii', errors='ignore')
-        pos = match.start()
-
-        # Search for Host header nearby (within 2KB after the request line)
-        search_region = chunk[pos:pos + 2048]
-        host_match = RE_HOST_HEADER.search(search_region)
-        host = host_match.group(1).decode('ascii', errors='ignore') if host_match else 'unknown'
-
-        # Clean up host (remove port for standard ports)
-        host = re.sub(r':(80|443)$', '', host)
-
-        # Search for response Date header nearby (within 8KB after request)
-        response_region = chunk[pos:pos + 8192]
-        date_match = RE_DATE_HEADER.search(response_region)
-        timestamp = parse_date(date_match.group(1)) if date_match else None
-
-        # Search for status code
-        status_match = RE_STATUS_LINE.search(response_region)
-        status_code = int(status_match.group(1)) if status_match else None
-
-        # Search for content type
-        ct_match = RE_CONTENT_TYPE.search(response_region)
-        content_type = ct_match.group(1).decode('ascii', errors='ignore').strip() if ct_match else None
-
-        entry = HttpEntry(
-            timestamp=timestamp,
-            method=method,
-            path=path,
-            host=host,
-            status_code=status_code,
-            content_type=content_type,
-            is_in_scope=is_in_scope(host),
-            byte_offset=base_offset + pos,
-        )
-        entries.append(entry)
-
-    return entries
+    """Extract conservative HTTP candidates from a byte window."""
+    return scan_http_records(chunk, base_offset)[0]
 
 
-def parse_burp_file(filepath: str, scope_patterns: list = None, progress_callback=None) -> ParseResult:
+def parse_burp_file(
+    filepath: str, scope_patterns: list = None, progress_callback=None,
+    time_mode: str = "response_date_estimate",
+    max_metadata_items: int = DEFAULT_MAX_METADATA_ITEMS,
+    metadata_memory_bytes: int = DEFAULT_METADATA_MEMORY_BYTES,
+    cancel_check=None,
+) -> ParseResult:
     """
     Parse a Burp Suite project file and extract HTTP traffic data.
 
@@ -323,49 +262,36 @@ def parse_burp_file(filepath: str, scope_patterns: list = None, progress_callbac
         progress_callback: Optional function to call with (processed_bytes, total_bytes).
     """
     filepath = Path(filepath)
+    source_hash = source_sha256(filepath)
     result = ParseResult(filename=filepath.name)
-    seen_offsets = set()
+    warnings = []
 
     file_size = filepath.stat().st_size
     print(f"[*] Parsing {filepath.name} ({file_size / (1024*1024):.1f} MB)...")
 
-    with open(filepath, 'rb') as f:
-        offset = 0
-        chunk_num = 0
-        while True:
-            f.seek(offset)
-            chunk = f.read(CHUNK_SIZE)
-            if not chunk:
-                break
+    native_history = None
+    if file_size:
+        with filepath.open('rb') as source, mmap.mmap(
+            source.fileno(), 0, access=mmap.ACCESS_READ
+        ) as data:
+            native_history = scan_proxy_history(
+                data, time_mode=time_mode,
+                check_cancelled=lambda: _check_cancelled(cancel_check),
+            )
+            if native_history and native_history.entries:
+                result.entries = native_history.entries
+                warnings = native_history.warnings
+            else:
+                result.entries, warnings = scan_http_records(data, time_mode=time_mode)
+                if native_history is not None:
+                    warnings = native_history.warnings + warnings
+    for entry in result.entries:
+        entry.source_ref = SourceReference(source_hash, entry.byte_offset)
+        result.all_hosts.add(entry.host)
+    if progress_callback:
+        progress_callback(file_size, file_size, "Reading HTTP candidates...")
 
-            entries = extract_http_entries_from_chunk(chunk, offset)
-
-            # Deduplicate entries from overlapping regions
-            for entry in entries:
-                if entry.byte_offset not in seen_offsets:
-                    if scope_patterns:
-                        entry.is_in_scope = is_in_scope(entry.host, scope_patterns)
-                    result.entries.append(entry)
-                    result.all_hosts.add(entry.host)
-                    if entry.is_in_scope:
-                        result.in_scope_hosts.add(entry.host)
-                    seen_offsets.add(entry.byte_offset)
-
-            chunk_num += 1
-            processed_mb = min((offset + CHUNK_SIZE) / (1024*1024), file_size / (1024*1024))
-            print(f"  [+] Processed {processed_mb:.0f}/{file_size/(1024*1024):.0f} MB "
-                  f"({len(result.entries)} entries found)")
-            
-            if progress_callback:
-                progress_callback(min(offset + CHUNK_SIZE, file_size), file_size, "Reading file chunks...")
-
-            # Move to next chunk with overlap
-            offset += CHUNK_SIZE - OVERLAP
-            if offset >= file_size:
-                break
-
-    # Sort entries by timestamp (entries without timestamp go to the end)
-    result.entries.sort(key=lambda e: (e.timestamp or datetime.max.replace(tzinfo=timezone.utc)))
+    # Keep source order. Session analysis sorts a separate timestamped view.
 
     # Auto-detect or apply scope
     if not scope_patterns:
@@ -373,6 +299,7 @@ def parse_burp_file(filepath: str, scope_patterns: list = None, progress_callbac
             progress_callback(file_size, file_size, "Auto-detecting scope...")
         print(f"\n[*] Auto-detecting target scope...")
         scope_patterns = auto_detect_scope(result.entries)
+        print("[*] Using auto-detected scope: " + (", ".join(scope_patterns) or "no hosts selected"))
 
     # Re-label entries based on final scope
     result.in_scope_hosts = set()
@@ -380,6 +307,71 @@ def parse_burp_file(filepath: str, scope_patterns: list = None, progress_callbac
         entry.is_in_scope = is_in_scope(entry.host, scope_patterns)
         if entry.is_in_scope:
             result.in_scope_hosts.add(entry.host)
+
+    native_selected = native_history is not None and bool(native_history.entries)
+    if native_selected:
+        diagnostics = [Diagnostic(
+            code='proxy_history_coverage',
+            message=(
+                f'{len(result.entries):,} of {native_history.row_count:,} Proxy HTTP history '
+                'rows were decoded. Other Burp tools are outside this report.'
+            ),
+        )]
+    else:
+        diagnostics = [Diagnostic(
+            code='unverified_project_format',
+            message='Burp project structure and record coverage are not verified.',
+        )]
+        if native_history is not None:
+            diagnostics.append(Diagnostic(
+                code='proxy_history_decode_failed',
+                message=(
+                    f'No Proxy history rows could be decoded from {native_history.row_count:,} '
+                    'matching row headers; HTTP text fallback was used.'
+                ),
+            ))
+    metadata_budget = MetadataBudget(
+        max_items=max_metadata_items, max_bytes=metadata_memory_bytes,
+    )
+    if not any(entry.capture_timestamp for entry in result.entries):
+        diagnostics.append(Diagnostic(
+            code='capture_time_unavailable',
+            message='Capture time is unavailable; any response Date is only an estimate.',
+        ))
+    diagnostics.extend(
+        Diagnostic(code=code, message=message,
+                   record_id=SourceReference(source_hash, offset).record_id)
+        for code, message, offset in warnings
+    )
+    seen_dates = set()
+    for entry in result.entries:
+        if entry.response_date is None:
+            continue
+        if entry.response_date in seen_dates:
+            diagnostics.append(Diagnostic(
+                'repeated_http_date',
+                'Equal response Date values do not establish request order.',
+                record_id=entry.record_id,
+            ))
+            break
+        seen_dates.add(entry.response_date)
+    status = 'partial' if result.entries else 'unsupported'
+    if not result.entries and any(code.startswith('truncated_') for code, _, _ in warnings):
+        status = 'malformed'
+    result.manifest = ResultManifest(
+        source_sha256=source_hash,
+        source_format=(
+            'burp-proxy-history-v1' if native_selected else
+            'unverified-burp-binary' if filepath.suffix.lower() == '.burp' else 'unknown-binary'
+        ),
+        input_status=status,
+        analysis_options=AnalysisOptions(
+            scope_patterns=tuple(scope_patterns or ()), time_mode=time_mode
+        ),
+        observed_period=AnalysisPeriod.from_entries(result.entries),
+        selected_period=AnalysisPeriod.from_entries(result.in_scope_entries),
+        diagnostics=tuple(diagnostics),
+    )
 
     # Compute sessions (in-scope entries only for accurate active hours)
     in_scope_entries = [e for e in result.entries if e.is_in_scope]
@@ -393,41 +385,84 @@ def parse_burp_file(filepath: str, scope_patterns: list = None, progress_callbac
     if progress_callback:
         progress_callback(file_size, file_size, "Extracting Burp annotations...")
     try:
-        result.annotations = extract_annotations(str(filepath))
+        result.annotations = extract_annotations(
+            str(filepath), budget=metadata_budget, diagnostics=diagnostics,
+            cancel_check=cancel_check,
+        )
         if result.annotations:
             print(f"    Annotations found: {len(result.annotations)}")
+    except ParseCancelled:
+        raise
     except Exception as e:
         print(f"    [!] Could not extract annotations: {e}")
         result.annotations = []
+        diagnostics.append(Diagnostic('annotation_extraction_failed', str(e)))
 
     # Extract organizer items
     if progress_callback:
         progress_callback(file_size, file_size, "Extracting Organizer items...")
     try:
-        result.organizer_items = extract_organizer_items(str(filepath), result.annotations, result.entries)
+        result.organizer_items = extract_organizer_items(
+            str(filepath), result.annotations, result.entries,
+            budget=metadata_budget, diagnostics=diagnostics,
+            cancel_check=cancel_check,
+        )
         if result.organizer_items:
-            # Cross-reference with parsed entries for status codes
-            entry_map = {}
-            for entry in result.entries:
-                key = (entry.method, entry.host, entry.path.split('?')[0])
-                if key not in entry_map and entry.status_code:
-                    entry_map[key] = entry.status_code
-            for oi in result.organizer_items:
-                key = (oi.method, oi.host, oi.path.split('?')[0])
-                if key in entry_map:
-                    oi.status_code = entry_map[key]
             print(f"    Organizer items: {len(result.organizer_items)}")
+    except ParseCancelled:
+        raise
     except Exception as e:
         print(f"    [!] Could not extract organizer items: {e}")
         result.organizer_items = []
+        diagnostics.append(Diagnostic('organizer_extraction_failed', str(e)))
 
-    # Classify traffic by tool based on temporal heuristic
+    diagnostics.extend(link_metadata(result))
+
+    # Classify in-scope traffic by the temporal tool heuristic.
     if progress_callback:
-        progress_callback(file_size, file_size, "Classifying traffic (this may take a while)...")
-    print("    Classifying traffic by tool (Proxy/Repeater/Intruder)...")
+        progress_callback(file_size, file_size, "Classifying in-scope traffic...")
+    print("    Using recorded Proxy source labels..." if native_selected else
+          "    Classifying traffic by tool (Proxy/Repeater/Intruder)...")
     classify_traffic(result.in_scope_entries)
+    result.manifest = replace(result.manifest, diagnostics=tuple(diagnostics))
 
     return result
+
+
+def link_metadata(result: ParseResult) -> list[Diagnostic]:
+    """Keep text matches tentative until a native record key confirms the link."""
+    candidates = defaultdict(list)
+    for entry in result.entries:
+        candidates[(entry.method.upper(), canonicalize_host(entry.host), entry.path)].append(entry)
+    by_id = {entry.record_id: entry for entry in result.entries}
+
+    source_hash = result.manifest.source_sha256 if result.manifest else None
+    diagnostics = []
+    for kind, items in (("annotation", result.annotations), ("organizer", result.organizer_items)):
+        for item in items:
+            if source_hash:
+                item.source_ref = SourceReference(source_hash, item.byte_offset)
+            if item.relation_status == "linked" and item.linked_record_id in by_id:
+                if kind == "organizer":
+                    item.status_code = by_id[item.linked_record_id].status_code
+                continue
+            matches = candidates.get((item.method.upper(), canonicalize_host(item.host), item.path), [])
+            item.linked_record_id = None
+            item.candidate_record_id = None
+            item.relation_status = "orphan"
+            if len(matches) == 1:
+                item.candidate_record_id = matches[0].record_id
+                item.relation_status = "candidate"
+            if kind == "organizer":
+                item.status_code = None
+            if len(matches) > 1:
+                item.relation_status = "ambiguous"
+            diagnostics.append(Diagnostic(
+                code=f"{kind}_{item.relation_status}",
+                message=f"{kind.capitalize()} has no verified HTTP record link.",
+                record_id=item.record_id,
+            ))
+    return diagnostics
 
 
 # ----- Session Analysis -----
@@ -478,40 +513,66 @@ def classify_traffic(entries: list):
     """
     Classify traffic into Intruder, Repeater, or Proxy based on heuristics.
     Modifies the `tool` attribute of HttpEntry objects in-place.
-    
+
     Heuristic criteria:
-    - Intruder: High frequency of requests to the same endpoint in a tight window.
+    - Intruder: More than 10 requests to the same host/method/base-path in 10 seconds.
     - Repeater: Isolated API requests, or repetitive slow-paced tested on same endpoint.
     - Proxy: Standard browsing (fast loads of different resources/assets).
+
+    Sorting is O(n log n); the two window pointers and endpoint counter process
+    each timestamped request once, giving O(n) window work and O(n) worst-case
+    auxiliary space. Times at exactly +/-5 seconds are included.
     """
-    timestamped = sorted([e for e in entries if e.timestamp], key=lambda e: e.timestamp)
+    timestamped = sorted((e for e in entries if e.timestamp), key=lambda e: e.timestamp)
     if not timestamped:
         return
-        
-    for i, e in enumerate(timestamped):
-        # 10-second sliding window
-        window_start = e.timestamp.timestamp() - 5
-        window_end = e.timestamp.timestamp() + 5
-        
-        # Consider only in-scope entries in the window
-        reqs_in_window = [
-            x for x in timestamped 
-            if window_start <= x.timestamp.timestamp() <= window_end
-        ]
-        
-        base_path = e.path.split('?')[0]
-        same_endpoint_count = sum(1 for x in reqs_in_window if x.path.split('?')[0] == base_path)
-        
+
+    # Query strings do not distinguish an endpoint for this heuristic. Host and
+    # method do, so activity on another origin or verb cannot inflate a burst.
+    endpoint_ids = [
+        (canonicalize_host(entry.host), entry.method.upper(), entry.path.split('?', 1)[0])
+        for entry in timestamped
+    ]
+    window_counts = Counter()
+    window_size = 0
+    left = right = 0
+
+    # Each pointer only advances. The active counter always describes the
+    # inclusive interval [entry.timestamp - 5s, entry.timestamp + 5s].
+    for i, entry in enumerate(timestamped):
+        window_start = entry.timestamp - timedelta(seconds=5)
+        window_end = entry.timestamp + timedelta(seconds=5)
+
+        while left < right and timestamped[left].timestamp < window_start:
+            endpoint_id = endpoint_ids[left]
+            window_counts[endpoint_id] -= 1
+            if window_counts[endpoint_id] == 0:
+                del window_counts[endpoint_id]
+            window_size -= 1
+            left += 1
+
+        while right < len(timestamped) and timestamped[right].timestamp <= window_end:
+            window_counts[endpoint_ids[right]] += 1
+            window_size += 1
+            right += 1
+
+        # Preserve tool labels supplied by a source adapter. This parser has no
+        # native Burp tool field, so its time-based classifications are inferred.
+        if entry.tool_source == 'recorded':
+            continue
+        entry.tool_source = 'inferred'
+        same_endpoint_count = window_counts[endpoint_ids[i]]
+
         if same_endpoint_count > 10:
-            e.tool = 'Intruder'
-        elif same_endpoint_count >= 2 and len(reqs_in_window) == same_endpoint_count:
+            entry.tool = 'Intruder'
+        elif same_endpoint_count >= 2 and window_size == same_endpoint_count:
             # Isolated bursts of identical requests
-            e.tool = 'Repeater'
-        elif len(reqs_in_window) == 1:
+            entry.tool = 'Repeater'
+        elif window_size == 1:
             # Completely isolated request
-            e.tool = 'Repeater'
+            entry.tool = 'Repeater'
         else:
-            e.tool = 'Proxy'
+            entry.tool = 'Proxy'
 
 
 # ----- Endpoint Aggregation -----
@@ -522,11 +583,14 @@ class EndpointSummary:
     host: str
     normalized_path: str
     methods: set = field(default_factory=set)
+    method_counts: dict = field(default_factory=dict)
     count: int = 0
     first_seen: Optional[datetime] = None
     last_seen: Optional[datetime] = None
     status_codes: set = field(default_factory=set)
     sample_paths: list = field(default_factory=list)
+    observed_paths: set = field(default_factory=set)
+    js_requests: set = field(default_factory=set)
 
 
 def aggregate_endpoints(entries: list) -> dict:
@@ -537,18 +601,32 @@ def aggregate_endpoints(entries: list) -> dict:
     endpoint_map = {}  # (host, normalized_path) -> EndpointSummary
 
     for entry in entries:
-        norm_path = normalize_path(entry.path)
-        key = (entry.host, norm_path)
+        path = entry.path.split('?', 1)[0].split('#', 1)[0]
+        norm_path = normalize_path(path)
+        host = entry.host.lower()
+        key = (host, norm_path)
 
         if key not in endpoint_map:
             endpoint_map[key] = EndpointSummary(
-                host=entry.host,
+                host=host,
                 normalized_path=norm_path,
             )
 
         ep = endpoint_map[key]
         ep.methods.add(entry.method)
+        ep.method_counts[entry.method] = ep.method_counts.get(entry.method, 0) + 1
         ep.count += 1
+        ep.observed_paths.add(path)
+        if path.casefold().endswith(('.js', '.mjs', '.cjs')):
+            scheme = ''
+            if entry.original_url:
+                try:
+                    parsed_scheme = urlsplit(entry.original_url).scheme.casefold()
+                except ValueError:
+                    parsed_scheme = ''
+                if parsed_scheme in {'http', 'https'}:
+                    scheme = parsed_scheme
+            ep.js_requests.add((scheme, entry.path))
 
         if entry.status_code:
             ep.status_codes.add(entry.status_code)
@@ -578,7 +656,9 @@ def aggregate_endpoints(entries: list) -> dict:
 # ----- Annotation Extraction -----
 
 
-def extract_annotations(filepath: str) -> list:
+def extract_annotations(filepath: str, *, budget: MetadataBudget = None,
+                        diagnostics: list = None, cancel_check=None,
+                        chunk_size: int = METADATA_SCAN_CHUNK_SIZE) -> list:
     """
     Extract Burp Suite annotations (notes) and Organizer collection data
     from a binary .burp file.
@@ -591,24 +671,33 @@ def extract_annotations(filepath: str) -> list:
 
     Returns a list of BurpAnnotation objects.
     """
-    with open(filepath, 'rb') as f:
-        data = f.read()
+    budget = budget or MetadataBudget()
+    with open(filepath, 'rb') as source:
+        if source.seek(0, 2) == 0:
+            return []
+        with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _extract_annotations_data(
+                data, budget=budget, diagnostics=diagnostics,
+                cancel_check=cancel_check, chunk_size=chunk_size,
+            )
+
+
+def _extract_annotations_data(data, *, budget: MetadataBudget = None,
+                              diagnostics: list = None, cancel_check=None,
+                              chunk_size: int = METADATA_SCAN_CHUNK_SIZE) -> list:
 
     text_marker = b'\xd0\x00\x00\x00\x64\x00'
     note_header = b'\x03\x01\x00\x0d\x02\x00\x15\x03\x00\x19'
-
+    budget = budget or MetadataBudget()
     annotations = []
-    pos = 0
-
-    while True:
-        pos = data.find(text_marker, pos)
-        if pos < 0:
-            break
+    for pos in _iter_find(
+        data, text_marker, chunk_size=chunk_size, cancel_check=cancel_check,
+    ):
+        _check_cancelled(cancel_check)
 
         # Verify this is a real annotation (note_header within 40 bytes before)
         lookback = data[max(0, pos - 40):pos]
         if note_header not in lookback:
-            pos += 1
             continue
 
         # Read UTF-16-LE text until null terminator
@@ -623,47 +712,36 @@ def extract_annotations(filepath: str) -> list:
             i += 2
 
         if not chars:
-            pos += 1
             continue
 
         note_text = b''.join(chars).decode('utf-16-le', errors='replace')
 
         if len(note_text) < 2:
-            pos += 1
             continue
 
         # Find associated HTTP request URL (ASCII search within 8KB before the note)
         method, host, path = _find_request_near(data, pos, search_distance=8000)
 
-        # Skip orphan annotations without a valid request (e.g., from BChecks/internal state)
-        if method == 'UNKNOWN' or host == 'unknown':
-            pos += 1
-            continue
-
         # Find associated collection name (search near the note in the binary)
         collection = _find_collection_for_note(data, pos)
 
-        annotations.append(BurpAnnotation(
+        annotation = BurpAnnotation(
             note=note_text,
             method=method,
             host=host,
             path=path,
             collection=collection,
             byte_offset=pos,
-        ))
+        )
+        if not budget.reserve(annotation):
+            _add_limit_diagnostic(
+                diagnostics, "annotation_limit_reached",
+                "Annotation extraction stopped at the configured metadata item or memory budget.",
+            )
+            break
+        annotations.append(annotation)
 
-        pos += 1
-
-    # Deduplicate by note text + path
-    seen = set()
-    unique = []
-    for a in annotations:
-        key = (a.note, a.path)
-        if key not in seen:
-            seen.add(key)
-            unique.append(a)
-
-    return unique
+    return annotations
 
 
 def _find_collection_for_note(data: bytes, note_offset: int) -> str:
@@ -842,45 +920,107 @@ def _find_request_near(data: bytes, note_offset: int, search_distance: int = 800
             hend += 1
         host_found = search_area[hstart:hend].decode('ascii', errors='replace').strip()
 
-    return method_found or 'UNKNOWN', host_found or 'unknown', path_found or '/'
+    return method_found or 'UNKNOWN', canonicalize_host(host_found or 'unknown'), path_found or '/'
 
 
-def extract_organizer_items(filepath: str, annotations: list = None, entries: list = None) -> list:
+def extract_organizer_items(
+    filepath: str, annotations: list = None, entries: list = None, *,
+    budget: MetadataBudget = None, diagnostics: list = None,
+    cancel_check=None, max_index_terms: int = MAX_ORGANIZER_INDEX_TERMS,
+    max_index_bytes: int = MAX_ORGANIZER_INDEX_BYTES,
+    chunk_size: int = METADATA_SCAN_CHUNK_SIZE,
+) -> list:
     """
     Extract Organizer tab items from a binary .burp file.
 
     Uses a collection-first approach: finds collection names, then
     looks for associated items (method + path) in their vicinity.
     """
-    with open(filepath, 'rb') as f:
-        data = f.read()
+    budget = budget or MetadataBudget()
+    with open(filepath, 'rb') as source:
+        if source.seek(0, 2) == 0:
+            return []
+        with mmap.mmap(source.fileno(), 0, access=mmap.ACCESS_READ) as data:
+            return _extract_organizer_items_data(
+                data, annotations, entries, budget=budget,
+                diagnostics=diagnostics, cancel_check=cancel_check,
+                max_index_terms=max_index_terms,
+                max_index_bytes=max_index_bytes, chunk_size=chunk_size,
+            )
+
+
+def _extract_organizer_items_data(
+    data, annotations=None, entries=None, *, budget: MetadataBudget = None,
+    diagnostics: list = None, cancel_check=None,
+    max_index_terms: int = MAX_ORGANIZER_INDEX_TERMS,
+    max_index_bytes: int = MAX_ORGANIZER_INDEX_BYTES,
+    chunk_size: int = METADATA_SCAN_CHUNK_SIZE,
+) -> list:
 
     # Build a set of path segments from parsed HTTP entries to filter false positives
     path_segments = set()
+    all_host_strings = set()
+    index_terms = 0
+    index_bytes = 0
+    index_overflow = False
+
+    def add_index_value(target, value):
+        nonlocal index_terms, index_bytes
+        if value in target:
+            return True
+        cost = 128 + len(value.encode('utf-8', errors='replace'))
+        if index_terms >= max_index_terms or index_bytes + cost > max_index_bytes:
+            return False
+        target.add(value)
+        index_terms += 1
+        index_bytes += cost
+        return True
+
     if entries:
         for e in entries:
+            _check_cancelled(cancel_check)
+            if (len(e.path) > MAX_ORGANIZER_INDEX_VALUE_CHARS
+                    or len(e.host) > MAX_ORGANIZER_INDEX_VALUE_CHARS):
+                index_overflow = True
+                break
             # Add path segments
             for seg in e.path.split('/'):
                 seg_clean = seg.split('?')[0].split('.')[0].lower()
-                if len(seg_clean) >= 2:
-                    path_segments.add(seg_clean)
+                if len(seg_clean) >= 2 and not add_index_value(path_segments, seg_clean):
+                    index_overflow = True
+                    break
                 # Also add file extensions (without dot)
                 if '.' in seg.split('?')[0]:
                     ext = seg.split('?')[0].rsplit('.', 1)[-1].lower()
-                    if len(ext) >= 2:
-                        path_segments.add(ext)
+                    if len(ext) >= 2 and not add_index_value(path_segments, ext):
+                        index_overflow = True
+                        break
+            if index_overflow:
+                break
             # Add hostname segments (split on dots)
             for part in e.host.split('.'):
-                if len(part) >= 2:
-                    path_segments.add(part.lower())
+                if len(part) >= 2 and not add_index_value(path_segments, part.lower()):
+                    index_overflow = True
+                    break
             # Also add the host as-is for substring matching
-            path_segments.add(e.host.lower())
+            host_value = e.host.lower()
+            if not index_overflow and (
+                not add_index_value(path_segments, host_value)
+                or not add_index_value(all_host_strings, host_value)
+            ):
+                index_overflow = True
+            if index_overflow:
+                break
 
-    # Collect all unique host strings for substring checking
-    all_host_strings = set()
-    if entries:
-        for e in entries:
-            all_host_strings.add(e.host.lower())
+    budget = budget or MetadataBudget()
+    if index_overflow:
+        _add_limit_diagnostic(
+            diagnostics, "organizer_index_limit_reached",
+            "Organizer extraction stopped because its host/path filter index reached the configured safety limit.",
+        )
+        return []
+    if budget.exhausted:
+        return []
 
     # Step 1: Find all collection names in the file
     # Collection names use both \x12 and \x0e type markers
@@ -912,67 +1052,65 @@ def extract_organizer_items(filepath: str, annotations: list = None, entries: li
         'Default resource pool',
     }
 
-    collections = []  # (offset, name)
+    def iter_collections():
+        for type_byte in [0x12, 0x0e]:
+            marker = bytes([0x00, 0x00, type_byte, 0x00, 0x00, 0x00])
+            for pos in _iter_find(
+                data, marker, chunk_size=chunk_size, cancel_check=cancel_check,
+            ):
+                _check_cancelled(cancel_check)
+                len_offset = pos + len(marker)
+                if len_offset + 2 >= len(data):
+                    continue
+                name_len = data[len_offset]
+                if not (2 <= name_len <= 30) or data[len_offset + 1] != 0x00:
+                    continue
+                text_start = len_offset + 2
+                text_end = text_start + name_len * 2
+                if text_end > len(data):
+                    continue
+                raw = data[text_start:text_end]
+                try:
+                    name = raw.decode('utf-16-le').rstrip('\x00')
+                except UnicodeDecodeError:
+                    continue
+                if (name and 3 <= len(name) <= 40
+                        and all(32 <= ord(c) < 127 for c in name)
+                        and '/' not in name and '=' not in name and '&' not in name
+                        and '.' not in name and not name.startswith('http')
+                        and not name.startswith('^') and not name.startswith('User-Agent')
+                        and not (len(name) > 8 and name.count('-') >= 3)
+                        and name not in blocklist and name.lower() not in blocklist
+                        and name.lower() not in path_segments
+                        and not any(name.lower() in host for host in all_host_strings)):
+                    nearby = data[max(0, pos - 200):pos + 200]
+                    container = b'\x02\x00\x00\x0a\x01\x00\x12'
+                    if container in nearby:
+                        yield pos, name
 
-    for type_byte in [0x12, 0x0e]:
-        marker = bytes([0x00, 0x00, type_byte, 0x00, 0x00, 0x00])
-        pos = 0
-        while True:
-            pos = data.find(marker, pos)
-            if pos < 0:
-                break
-            len_offset = pos + len(marker)
-            if len_offset + 2 >= len(data):
-                break
-            name_len = data[len_offset]
-            if not (2 <= name_len <= 30) or data[len_offset + 1] != 0x00:
-                pos += 1
-                continue
-            text_start = len_offset + 2
-            text_end = text_start + name_len * 2
-            if text_end > len(data):
-                pos += 1
-                continue
-            raw = data[text_start:text_end]
-            try:
-                name = raw.decode('utf-16-le').rstrip('\x00')
-            except UnicodeDecodeError:
-                pos += 1
-                continue
-            if (name and 3 <= len(name) <= 40       # min 3 chars to filter micro-strings
-                    and all(32 <= ord(c) < 127 for c in name)
-                    and '/' not in name              # reject path fragments (0/app)
-                    and '=' not in name              # reject query params (ek=)
-                    and '&' not in name              # reject query strings
-                    and '.' not in name              # reject domain/file names
-                    and not name.startswith('http')
-                    and not name.startswith('^')
-                    and not name.startswith('User-Agent')
-                    and not (len(name) > 8 and name.count('-') >= 3)
-                    and name not in blocklist
-                    and name.lower() not in blocklist
-                    and name.lower() not in path_segments
-                    and not any(name.lower() in h for h in all_host_strings)):
-                # Additional check: must be in a region that also has
-                # an organizer container marker nearby
-                nearby = data[max(0, pos - 200):pos + 200]
-                container = b'\x02\x00\x00\x0a\x01\x00\x12'
-                if container in nearby:
-                    collections.append((pos, name))
-            pos += 1
-
-
-    if not collections:
-        return []
-
-    # Step 2: For each collection, find items (method + path) in nearby regions
+    # Step 2: Each candidate is processed immediately; no file-sized collection index.
     item_marker = b'\x06\x00\x00\x16\x01\x00\x1e\x02\x00\x26\x03\x00\x2a'
     note_header = b'\x03\x01\x00\x0d\x02\x00\x15\x03\x00\x19'
     text_marker_b = b'\xd0\x00\x00\x00\x64\x00'
 
     organizer_items = []
+    seen_offsets = set()
+    candidate_count = 0
+    max_collection_candidates = min(
+        MAX_ORGANIZER_COLLECTION_CANDIDATES,
+        max(1000, budget.max_items * 2),
+    )
+    stop_extraction = False
 
-    for coll_offset, coll_name in collections:
+    for coll_offset, coll_name in iter_collections():
+        _check_cancelled(cancel_check)
+        if candidate_count >= max_collection_candidates:
+            _add_limit_diagnostic(
+                diagnostics, "organizer_candidate_limit_reached",
+                "Organizer extraction stopped after reaching its collection candidate safety limit.",
+            )
+            break
+        candidate_count += 1
         # Search in a 3000-byte window around the collection name
         search_start = max(0, coll_offset - 2000)
         search_end = min(len(data), coll_offset + 1000)
@@ -981,6 +1119,7 @@ def extract_organizer_items(filepath: str, annotations: list = None, entries: li
         # Find all item markers in this region
         im_pos = 0
         while True:
+            _check_cancelled(cancel_check)
             im_pos = region.find(item_marker, im_pos)
             if im_pos < 0:
                 break
@@ -1078,27 +1217,30 @@ def extract_organizer_items(filepath: str, annotations: list = None, entries: li
                     if chars:
                         note = b''.join(chars).decode('utf-16-le', errors='replace')
 
-            organizer_items.append(OrganizerItem(
-                collection=coll_name,
-                method=method,
-                host=host,
-                path=path,
-                note=note,
-                byte_offset=abs_pos,
-            ))
+            if abs_pos not in seen_offsets:
+                item = OrganizerItem(
+                    collection=coll_name,
+                    method=method,
+                    host=host,
+                    path=path,
+                    note=note,
+                    byte_offset=abs_pos,
+                )
+                if not budget.reserve(item):
+                    _add_limit_diagnostic(
+                        diagnostics, "organizer_limit_reached",
+                        "Organizer extraction stopped at the configured metadata item or memory budget.",
+                    )
+                    stop_extraction = True
+                    break
+                seen_offsets.add(abs_pos)
+                organizer_items.append(item)
 
             im_pos += 1
+        if stop_extraction:
+            break
 
-    # Deduplicate by collection + method + path
-    seen = set()
-    unique = []
-    for oi in organizer_items:
-        key = (oi.collection, oi.method, oi.path)
-        if key not in seen:
-            seen.add(key)
-            unique.append(oi)
-
-    return unique
+    return organizer_items
 
 
 
